@@ -1,6 +1,7 @@
 import {
 	isNonConstantDefault,
 	parseSqliteDdl,
+	parseSqliteFks,
 	parseSqliteIndex,
 	parseViewSQL,
 	stripSqlComments,
@@ -459,6 +460,39 @@ describe('parse ddl', (t) => {
 			},
 			checks: [],
 		});
+	});
+});
+
+// https://github.com/drizzle-team/drizzle-orm/issues/6764
+// commas inside a column definition (type precision/scale, function defaults,
+// string defaults) must not split the definition, or the inline constraint is lost
+describe('parseSqliteDdl keeps inline constraints on columns with commas in the definition', () => {
+	test('UNIQUE on DECIMAL with precision and scale', () => {
+		const ddl = 'CREATE TABLE t (id INTEGER PRIMARY KEY, amount DECIMAL(10,2) UNIQUE)';
+		expect(parseSqliteDdl(ddl).uniques).toStrictEqual([{ name: null, columns: ['amount'] }]);
+	});
+
+	test('UNIQUE with function and string defaults containing commas', () => {
+		const ddl = 'CREATE TABLE t ('
+			+ "id INTEGER PRIMARY KEY, created INTEGER DEFAULT (strftime('%s','now')) UNIQUE, "
+			+ "label TEXT DEFAULT 'a,b' UNIQUE, amount DECIMAL(10,2) UNIQUE)";
+		expect(parseSqliteDdl(ddl).uniques).toStrictEqual([
+			{ name: null, columns: ['created'] },
+			{ name: null, columns: ['label'] },
+			{ name: null, columns: ['amount'] },
+		]);
+	});
+
+	test('named inline PRIMARY KEY on a column with precision and scale', () => {
+		const ddl = 'CREATE TABLE t (amount DECIMAL(10,2) CONSTRAINT t2_pk PRIMARY KEY)';
+		expect(parseSqliteDdl(ddl).pk).toStrictEqual({ name: 't2_pk', columns: ['amount'] });
+	});
+
+	test('inline REFERENCES on a column with precision and scale', () => {
+		const ddl = 'CREATE TABLE t (id INTEGER PRIMARY KEY, amount DECIMAL(10,2) REFERENCES p(x))';
+		expect(parseSqliteFks(ddl)).toStrictEqual([
+			{ name: null, fromTable: 't', toTable: 'p', fromColumns: ['amount'], toColumns: ['x'] },
+		]);
 	});
 });
 

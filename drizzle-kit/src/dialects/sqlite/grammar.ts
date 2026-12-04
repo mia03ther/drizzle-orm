@@ -627,6 +627,57 @@ interface IParseResult {
 }
 
 /**
+ * Splits a CREATE TABLE body into top-level definitions, splitting only on commas
+ * that are not inside parentheses or quoted literals. A plain `split(',')` breaks
+ * column definitions whose type or default contains a comma, e.g.
+ * `amount DECIMAL(10,2) UNIQUE` or `label TEXT DEFAULT 'a,b' UNIQUE`, and the
+ * trailing constraint keywords are then lost.
+ * https://github.com/drizzle-team/drizzle-orm/issues/6764
+ */
+const splitTopLevelDefinitions = (body: string): string[] => {
+	const parts: string[] = [];
+	let depth = 0;
+	let quote: string | null = null;
+	let cur = '';
+
+	for (let i = 0; i < body.length; i++) {
+		const char = body[i];
+
+		if (quote) {
+			cur += char;
+			if (char !== quote) continue;
+			// handle doubled-quote escaping (e.g. '' inside a '...' literal)
+			if (quote !== ']' && body[i + 1] === quote) {
+				cur += body[i + 1];
+				i += 1;
+				continue;
+			}
+			quote = null;
+			continue;
+		}
+
+		if (char === "'" || char === '"' || char === '`' || char === '[') {
+			quote = char === '[' ? ']' : char;
+			cur += char;
+			continue;
+		}
+
+		if (char === '(') depth += 1;
+		else if (char === ')') depth -= 1;
+		else if (char === ',' && depth === 0) {
+			parts.push(cur);
+			cur = '';
+			continue;
+		}
+
+		cur += char;
+	}
+
+	parts.push(cur);
+	return parts;
+};
+
+/**
  * Parses a SQLite DDL string to find primary key and unique constraints
  * Handles quoted with [], ``, "", or no quotes
  */
@@ -682,7 +733,7 @@ export function parseSqliteDdl(rawDdl: string): IParseResult {
 	});
 
 	// split the remaining body into individual definition parts
-	const definitions = tableBody.split(',').filter((def) => def.trim() !== '');
+	const definitions = splitTopLevelDefinitions(tableBody).filter((def) => def.trim() !== '');
 
 	const inlineConstraintNameRegex = new RegExp(`CONSTRAINT\\s+(${ident})`, 'i');
 	for (const def of definitions) {
@@ -772,7 +823,7 @@ export function parseSqliteFks(ddl: string): IFkConstraint[] {
 	});
 
 	// find inline REFERENCES on the cleaned string
-	const definitions = tableBody.split(',').filter((def) => def.trim() !== '');
+	const definitions = splitTopLevelDefinitions(tableBody).filter((def) => def.trim() !== '');
 
 	for (const def of definitions) {
 		const trimmedDef = def.trim();
