@@ -27,7 +27,13 @@ import type {
 } from './ddl';
 import { createDDL, tablesFromDDL } from './ddl';
 import { defaults, defaultsCommutative, isSerialType } from './grammar';
-import type { JsonAlterCheck, JsonAlterPrimaryKey, JsonRecreateIndex, JsonStatement } from './statements';
+import type {
+	JsonAddColumn,
+	JsonAlterCheck,
+	JsonAlterPrimaryKey,
+	JsonRecreateIndex,
+	JsonStatement,
+} from './statements';
 import { prepareStatement } from './statements';
 
 const columnKey = (it: { schema: string; table: string; name: string }) =>
@@ -993,6 +999,85 @@ export const ddlDiff = async (
 	// use two recreated columns, so the list holds each key one time.
 	const fksOfRecreatedColumns: ForeignKey[] = [];
 
+	// Postgres refuses SET DATA TYPE on a column that a stored generated column uses, so a generated column
+	// that references a retyped column must go away before the type change and come back after it. The drop
+	// runs with `jsonDropColumnsStatemets` (before the alters) and the add runs with `jsonAddGeneratedColumns`
+	// (after them): the two cannot sit next to each other, so the existing `recreate_column` statement,
+	// which drops and adds in one place, cannot do this. A column whose own generated expression also
+	// changed is taken out of `columnsToRecreate` and handled here instead, because recreating it before
+	// the type change would put it back in the way of the alter.
+	const jsonAddGeneratedColumns: JsonAddColumn[] = [];
+	for (const alter of columnAlters) {
+		// Only alters that actually emit SET DATA TYPE: the convertor decides it from the same three fields.
+		// A column that becomes generated is recreated instead of altered, so it never emits one.
+		if (!(alter.type || alter.typeSchema || alter.dimensions)) continue;
+		if (alter.generated && alter.generated.to !== null) continue;
+
+		const dependents = ddl1.columns.list({ schema: alter.schema, table: alter.table }).filter((column) =>
+			column.generated
+			&& checkColumns(column.generated.as, ddl1, alter.schema, alter.table).includes(alter.$left.name)
+			&& !jsonAddGeneratedColumns.some((added) => columnKey(added.column) === columnKey(column))
+			&& !columnsToDelete.some((deleted) => columnKey(deleted) === columnKey(column))
+		);
+
+		for (const generated of dependents) {
+			const recreateIndex = columnsToRecreate.findIndex((it) => columnKey(it) === columnKey(generated));
+			if (recreateIndex !== -1) columnsToRecreate.splice(recreateIndex, 1);
+
+			// Push keeps the expression the database already has: it does not compare generated expressions.
+			// A migration carries the new state.
+			const toAdd = mode === 'push'
+				? generated
+				: ddl2.columns.one({ schema: generated.schema, table: generated.table, name: generated.name }) ?? generated;
+
+			// The indexes, unique constraints and foreign keys of the column are recreated with it, exactly
+			// like the ones of a recreated column below.
+			const indexes = ddl2.indexes.list({ table: generated.table, schema: generated.schema }).filter((index) =>
+				index.columns.some((column) => trimChar(column.value, '`') === generated.name)
+			);
+			for (const index of indexes) {
+				const isListed = jsonCreateIndexes.some((it) =>
+					it.index.schema === index.schema && it.index.name === index.name
+				);
+				if (!isListed) jsonCreateIndexes.push({ type: 'create_index', index });
+			}
+
+			const uniques = ddl2.uniques.list({
+				table: generated.table,
+				schema: generated.schema,
+				columns: { CONTAINS: generated.name },
+			});
+			for (const unique of uniques) {
+				const isListed = jsonAddedUniqueConstraints.some(({ unique: other }) =>
+					other.schema === unique.schema && other.table === unique.table && other.name === unique.name
+				);
+				if (!isListed) jsonAddedUniqueConstraints.push({ type: 'add_unique', unique });
+			}
+
+			const fksFrom = ddl2.fks.list({
+				table: generated.table,
+				schema: generated.schema,
+				columns: { CONTAINS: generated.name },
+			});
+			const fksTo = ddl2.fks.list({
+				tableTo: generated.table,
+				schemaTo: generated.schema,
+				columnsTo: { CONTAINS: generated.name },
+			});
+			for (const fk of [...fksFrom, ...fksTo]) {
+				if (!fksOfRecreatedColumns.some((other) => isSameFk(other, fk))) fksOfRecreatedColumns.push(fk);
+			}
+
+			jsonDropColumnsStatemets.push(prepareStatement('drop_column', { column: generated }));
+			jsonAddGeneratedColumns.push(prepareStatement('add_column', {
+				column: toAdd,
+				// if pk existed before and new column now has pk, this will trigger alter_pk, that will automatically add pk
+				isPK: false,
+				isCompositePK: pkColumnsBeforeAdd.has(columnKey(toAdd)),
+			}));
+		}
+	}
+
 	const jsonRecreateColumns = columnsToRecreate.map((it) => {
 		const indexes = ddl2.indexes.list({ table: it.table, schema: it.schema }).filter((index) =>
 			index.columns.some((column) => trimChar(column.value, '`') === it.name)
@@ -1115,6 +1200,9 @@ export const ddlDiff = async (
 	jsonStatements.push(...jsonDropColumnsStatemets);
 	jsonStatements.push(...jsonAlteredPKs);
 	jsonStatements.push(...jsonAlterColumns);
+	// The generated columns dropped above come back only now that the type change ran: Postgres recomputes
+	// them from the new type.
+	jsonStatements.push(...jsonAddGeneratedColumns);
 
 	jsonStatements.push(...jsonRecreateIndex);
 

@@ -1,7 +1,7 @@
 // test cases
 
 import { SQL, sql } from 'drizzle-orm';
-import { foreignKey, index, integer, pgEnum, pgTable, text, unique, varchar } from 'drizzle-orm/pg-core';
+import { bigint, foreignKey, index, integer, pgEnum, pgTable, text, unique, varchar } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { diff, PostgresSchema, prepareTestDatabase, push, TestDatabase } from './mocks';
 
@@ -812,4 +812,30 @@ test.each([
 
 	expect(st).toStrictEqual(expected);
 	expect((await push({ db, to: after })).sqlStatements).toStrictEqual([]);
+});
+
+// https://github.com/drizzle-team/drizzle-orm/issues/6754
+// Postgres refuses SET DATA TYPE on a column that a stored generated column uses, so the generated column
+// must be dropped before the type change and added back after it (Postgres recomputes it).
+test('retyping a column used by a stored generated column drops and re-adds it', async () => {
+	const from = {
+		t: pgTable('t', {
+			id: integer('id').primaryKey(),
+			c: integer('c'),
+			g: integer('g').generatedAlwaysAs(sql`"c" * 2`),
+		}),
+	};
+	const to = {
+		t: pgTable('t', {
+			id: integer('id').primaryKey(),
+			c: bigint('c', { mode: 'bigint' }),
+			g: integer('g').generatedAlwaysAs(sql`"c" * 2`),
+		}),
+	};
+
+	expect(await generateAndRun(from, to)).toStrictEqual([
+		'ALTER TABLE "t" DROP COLUMN "g";',
+		'ALTER TABLE "t" ALTER COLUMN "c" SET DATA TYPE bigint USING "c"::bigint;',
+		'ALTER TABLE "t" ADD COLUMN "g" integer GENERATED ALWAYS AS ("c" * 2) STORED;',
+	]);
 });
