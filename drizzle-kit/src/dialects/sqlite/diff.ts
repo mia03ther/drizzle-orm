@@ -249,9 +249,13 @@ export const ddlDiff = async (
 		})
 		.flat();
 
-	const jsonDropIndexes = indexesByTable.map((it) =>
-		it.deleted.map((index) => prepareStatement('drop_index', { index }))
-	).flat();
+	// indexes on a table that is being recreated are already dropped with the old
+	// table (DROP TABLE drops its indexes), so emitting DROP INDEX for them after
+	// the rebuild fails with "no such index" — https://github.com/drizzle-team/drizzle-orm/issues/6765
+	const jsonDropIndexes = indexesByTable
+		.filter((it) => !setOfTablesToRecereate.has(it.table))
+		.map((it) => it.deleted.map((index) => prepareStatement('drop_index', { index })))
+		.flat();
 	for (const it of indexesAlters) {
 		if (setOfTablesToRecereate.has(it.table)) continue;
 		else jsonDropIndexes.push(prepareStatement('drop_index', { index: it.$left }));

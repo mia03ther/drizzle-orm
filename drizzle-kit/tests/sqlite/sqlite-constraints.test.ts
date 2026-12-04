@@ -500,6 +500,54 @@ test('Issue No6060. Recreate table with unique', async () => {
 	expect(pst1).toStrictEqual(st_1);
 });
 
+// https://github.com/drizzle-team/drizzle-orm/issues/6765
+test('Issue No6765. Drop index on a rebuilt table should not emit DROP INDEX', async () => {
+	const from = {
+		t: sqliteTable(
+			't',
+			{
+				id: integer('id').primaryKey(),
+				a: integer('a'),
+				b: integer('b'),
+			},
+			(t) => [unique('t_a_key').on(t.a), index('t_b_idx').on(t.b)],
+		),
+	};
+
+	const to = {
+		t: sqliteTable('t', {
+			id: integer('id').primaryKey(),
+			a: integer('a'),
+			b: integer('b'),
+		}),
+	};
+
+	const { sqlStatements: st } = await diff(from, to, []);
+
+	await push({ db, to: from });
+	const { sqlStatements: pst } = await push({
+		db,
+		to,
+	});
+
+	// the rebuild already drops the old table together with its indexes,
+	// so no DROP INDEX for t_b_idx may be emitted after it
+	const st0 = [
+		'PRAGMA foreign_keys=OFF;',
+		`CREATE TABLE \`__new_t\` (
+\t\`id\` integer PRIMARY KEY,
+\t\`a\` integer,
+\t\`b\` integer
+);\n`,
+		'INSERT INTO `__new_t`(`id`, `a`, `b`) SELECT `id`, `a`, `b` FROM `t`;',
+		'DROP TABLE `t`;',
+		'ALTER TABLE `__new_t` RENAME TO `t`;',
+		'PRAGMA foreign_keys=ON;',
+	];
+	expect(st).toStrictEqual(st0);
+	expect(pst).toStrictEqual(st0);
+});
+
 test('unique multistep #1', async () => {
 	const sch1 = {
 		users: sqliteTable('users', {
